@@ -1,6 +1,7 @@
--- Plays Level 1 from the start platform to the finish using real input actions.
--- Run during a playtest, in the CLIENT datamodel (execute_luau, or the client command bar).
--- Returns a log. "FINISHED" means the course can be completed with the current tuning.
+-- Plays Level 1 from start to finish through the real input actions, and reports what happened.
+-- Run on the CLIENT during a playtest (execute_luau with datamodel_type "Client").
+-- Steers like a player: turns the camera and holds keys relative to it.
+-- The last line must be FINISHED.
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -10,6 +11,7 @@ local character = player.Character or player.CharacterAdded:Wait()
 local root = character:WaitForChild("HumanoidRootPart")
 local context = ReplicatedStorage:WaitForChild("MovementContext")
 local level = workspace:WaitForChild("Level1")
+task.wait(1.5)
 
 local lines, startTime = {}, os.clock()
 local function log(text)
@@ -25,16 +27,18 @@ local function bind(name)
 end
 local jump, grapple = bind("MomentumJump"), bind("Grapple")
 
-local FORWARD = Vector3.new(0, 0, -1)
-local move, aimAt = Vector3.zero, Vector3.new(0, 0, -5000)
+-- `heading` is the x, z the camera faces; `forward` whether W is held.
+local heading, forward = Vector2.new(0, 1e5), false
+local function look()
+	local offset = Vector3.new(heading.X, 0, -heading.Y) - root.Position
+	return Vector3.new(offset.X, 0, offset.Z).Unit
+end
 RunService:BindToRenderStep("BotCamera", Enum.RenderPriority.Camera.Value - 1, function()
 	local camera = workspace.CurrentCamera
-	local offset = aimAt - root.Position
-	local direction = Vector3.new(offset.X, 0, offset.Z).Unit + Vector3.yAxis * 0.2 -- a nearly level view
-	camera.CFrame = CFrame.lookAlong(camera.CFrame.Position, direction.Unit)
+	camera.CFrame = CFrame.lookAlong(camera.CFrame.Position, (look() + Vector3.yAxis * 0.2).Unit)
 end)
 RunService:BindToRenderStep("BotMove", Enum.RenderPriority.Character.Value + 1, function()
-	player:Move(move, false)
+	player:Move(if forward then look() else Vector3.zero, false)
 end)
 
 local function mode()
@@ -43,7 +47,6 @@ end
 local modeChanged = character:GetAttributeChangedSignal("MoveMode"):Connect(function()
 	log("-> " .. mode())
 end)
-
 local function waitFor(condition, timeout, what)
 	local began = os.clock()
 	while os.clock() - began < timeout do
@@ -56,7 +59,7 @@ local function waitFor(condition, timeout, what)
 end
 local function past(z)
 	return function()
-		return root.Position.Z < -z
+		return -root.Position.Z > z
 	end
 end
 local function isMode(name)
@@ -69,20 +72,22 @@ local function tapJump()
 	task.wait(0.08)
 	jump:Fire(false)
 end
-local function toward(x, z)
-	return (Vector3.new(x, 0, -z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Unit
+local function face(x, z)
+	heading, forward = Vector2.new(x, z), true
 end
 local function walkTo(x, z)
+	face(x, z)
 	waitFor(function()
-		move = toward(x, z)
-		return (root.Position - Vector3.new(x, root.Position.Y, -z)).Magnitude < 1
-	end, 6, `walk to {x}, {z}`)
-	move = Vector3.zero
+		return (root.Position - Vector3.new(x, root.Position.Y, -z)).Magnitude < 1.5
+	end, 8, `walk to {x}, {z}`)
+	forward = false
+	heading = Vector2.new(0, 1e5)
 	task.wait(0.2)
 end
-local function swing(name, releaseAfter)
-	local anchor = level[name]
-	aimAt = anchor.Position
+-- Aims at x, z and holds grapple until it attaches, then steers for exitX, exitZ and lets
+-- go on the way up, `releaseAfter` studs beyond the anchor point.
+local function swing(name, x, z, releaseAfter, exitX, exitZ)
+	face(x, z)
 	waitFor(function()
 		grapple:Fire(true)
 		task.wait(0.1)
@@ -93,16 +98,19 @@ local function swing(name, releaseAfter)
 		task.wait(0.03)
 		return false
 	end, 2, "attach to " .. name)
+	local anchor = root:FindFirstChildOfClass("RopeConstraint").Attachment1
+	log(`{name}: rope to {anchor.Parent.Name}`)
+	local anchorZ = -anchor.WorldPosition.Z
+	face(exitX, exitZ)
 	waitFor(function()
-		return root.Position.Z < anchor.Position.Z - releaseAfter and root.AssemblyLinearVelocity.Y > 0
+		return -root.Position.Z > anchorZ + releaseAfter and root.AssemblyLinearVelocity.Y > 0
 	end, 4, "swing past " .. name)
 	grapple:Fire(false)
 	task.wait(0.05)
-	aimAt = Vector3.new(0, 0, -5000)
 end
 local function rest(name)
 	waitFor(isMode("Ground"), 4, "land on " .. name)
-	move = Vector3.zero
+	forward = false
 	task.wait(0.5)
 	local want, got = level[name]:GetAttribute("Order"), player:GetAttribute("CheckpointOrder")
 	log(`reached {name} ({got})`)
@@ -111,60 +119,78 @@ end
 
 local ok, problem = pcall(function()
 	waitFor(isMode("Ground"), 5, "first landing")
-	assert(root.Position.Z > -24, "start the playtest fresh: not on the start platform")
+	assert(root.Position.Z > -28, "start the playtest fresh: not on the start platform")
 
-	move = FORWARD
-	waitFor(past(20), 4, "run-up")
+	-- 1. One swing
+	face(0, 1e5)
+	waitFor(past(24), 4, "run-up")
 	tapJump()
-	swing("Swing1", 20)
+	swing("Swing1", 0, 98, 25, 0, 200)
 	rest("Rest1")
 
-	move = FORWARD
-	waitFor(past(126), 4, "run-up")
+	-- 2. Three swings round two barriers
+	walkTo(0, 180)
+	face(0, 1e5)
+	waitFor(past(209), 4, "run-up")
 	tapJump()
-	swing("Swing2a", 14)
-	swing("Swing2b", 14)
-	swing("Swing2c", 14)
-	move = toward(0, 345)
+	swing("Swing2a", -8, 283, 20, -14, 335)
+	swing("Swing2b", 8, 378, 20, 16, 430)
+	swing("Swing2c", 0, 473, 20, 0, 560)
 	rest("Rest2")
 
-	walkTo(0, 322)
-	move = FORWARD
-	jump:Fire(true) -- hold to hop and build speed down the runway
-	waitFor(past(430), 8, "hop down the runway")
+	-- 3. Hop and strafe round four barriers, then two gaps
+	walkTo(8, 560)
+	jump:Fire(true)
+	for index, side in { 1, -1, 1, -1 } do
+		face(side * 11, 603 + index * 100)
+		waitFor(past(600 + index * 100), 6, `pass barrier {index}`)
+	end
+	face(0, 1400)
+	waitFor(past(1050), 3, "end of runway")
 	jump:Fire(false)
-	for _, edge in { 460, 509, 558 } do -- then one jump near each edge
+	for _, edge in { 1140, 1232 } do
 		waitFor(function()
-			return mode() == "Ground" and root.Position.Z < -(edge - 4)
-		end, 3, `reach the edge at {edge}`)
+			return mode() == "Ground" and -root.Position.Z > edge - 8
+		end, 4, `reach the edge at {edge}`)
 		tapJump()
 	end
 	rest("Rest3")
 
-	walkTo(4, 610)
-	move = FORWARD
-	waitFor(past(624), 4, "run-up")
+	-- 4. Two walls
+	walkTo(3, 1335)
+	face(3, 1e5)
+	waitFor(past(1362), 4, "run-up")
 	tapJump()
 	waitFor(isMode("WallRun"), 1, "right wall-run")
-	waitFor(past(672), 3, "end of right wall")
+	waitFor(past(1430), 3, "end of right wall")
 	tapJump()
 	waitFor(function()
 		return mode() == "WallRun" and root.Position.X < 0
 	end, 2, "left wall-run")
-	waitFor(past(728), 3, "end of left wall")
+	waitFor(past(1505), 3, "end of left wall")
 	tapJump()
 	rest("Rest4")
 
-	walkTo(4, 768)
-	move = FORWARD
-	waitFor(past(784), 4, "run-up")
+	-- 5. Swinging from a plain roof
+	walkTo(0, 1560)
+	face(0, 1e5)
+	waitFor(past(1591), 4, "run-up")
+	tapJump()
+	swing("Roof 1", -12, 1720, 20, -16, 1770)
+	swing("Roof 2", 12, 1840, 20, 14, 1900)
+	swing("Roof 3", 5, 2020, 20, 0, 2020)
+	rest("Rest5")
+
+	-- 6. Wall-run, then two swings round a barrier
+	walkTo(3, 2025)
+	face(3, 1e5)
+	waitFor(past(2056), 4, "run-up")
 	tapJump()
 	waitFor(isMode("WallRun"), 1, "combo wall-run")
-	waitFor(past(822), 3, "end of combo wall")
+	waitFor(past(2112), 3, "end of combo wall")
 	tapJump()
-	swing("ComboSwing1", 14)
-	swing("ComboSwing2", 14)
-	move = toward(0, 1005)
+	swing("ComboSwing1", -10, 2180, 20, -22, 2230)
+	swing("ComboSwing2", 0, 2275, 20, 0, 2370)
 	rest("Finish")
 	assert(player:GetAttribute("Stage") == 2, "finish did not advance the stage")
 	log("FINISHED")

@@ -17,7 +17,7 @@ local Config = require(ReplicatedStorage.Shared.Config)
 local CheckpointService = {}
 
 local CHECK_INTERVAL = 0.1
-local STAND_HEIGHT = 8 -- the character's centre must be within this height above the pad
+local STAND_HEIGHT = 14 -- the character's centre must be within this height above the pad. Covers a hop, so fast players can't skip one
 local SPAWN_HEIGHT = 5
 
 local function getOrder(checkpoint: BasePart): number

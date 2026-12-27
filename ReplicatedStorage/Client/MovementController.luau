@@ -1,5 +1,5 @@
 --!strict
--- Momentum movement: run, jump, bunny-hop, swing, wall-run and ledge climb.
+-- Momentum movement: run, jump, bunny-hop, strafe, swing, wall-run and ledge climb.
 --
 -- On the ground the Humanoid moves the character and we only set its WalkSpeed.
 -- In every other mode the Humanoid is put in the Physics state, which leaves
@@ -59,6 +59,8 @@ local GROUND_TOLERANCE = 0.35
 local STEP_DOWN = 1 -- stay grounded over drops smaller than this
 local CAST_LIFT = 2 -- ground casts start this far up, so they never begin inside a platform
 local MIN_GROUND_NORMAL_Y = 0.7
+local OVERTURN = 0.6 -- about 37 degrees; pointing further back than this is braking on purpose
+local GROUND_TURN_MARGIN = 4 -- studs/s lost to a turn that are forgiven each frame
 
 local body: Body? = nil
 local target: GrappleTargeting.Target? = nil
@@ -134,7 +136,7 @@ local function findLedge(b: Body, dt: number): (number?, Vector3)
 end
 
 local function isRunnableWall(hit: RaycastResult?): boolean
-	return hit ~= nil and math.abs(hit.Normal.Y) < 0.2 and not hit.Instance:HasTag(Config.NoWallRunTag)
+	return hit ~= nil and math.abs(hit.Normal.Y) < 0.2 and not hit.Instance:HasTag(Config.BarrierTag)
 end
 
 -- Looks for a wall to either side of the direction of travel.
@@ -148,6 +150,33 @@ local function findWall(b: Body, travel: Vector3): RaycastResult?
 		end
 	end
 	return best
+end
+
+----------------------------------------------------------------------
+-- Strafing
+----------------------------------------------------------------------
+
+-- The speed-building part of a strafe. Pushes along `direction` only while the
+-- velocity in that direction is below `window`. Side-on to your travel that
+-- bends your path and lengthens the velocity; straight ahead it does nothing.
+-- Turning the camera too fast leaves `direction` pointing a little backwards. That still
+-- turns you but doesn't brake, so a clumsy strafe costs nothing.
+-- Returns the new velocity and how much of `push` was left over.
+local function strafe(velocity: Vector3, direction: Vector3, push: number, window: number): (Vector3, number)
+	local along = velocity:Dot(direction)
+	if along < 0 and along > -OVERTURN * velocity.Magnitude then
+		direction = (direction - velocity * (along / velocity:Dot(velocity))).Unit
+		along = 0
+	end
+	local used = math.clamp(window - along, 0, push)
+	return velocity + direction * used, push - used
+end
+
+-- Adds `push`, but never past `baseSpeed` or the current speed: beyond that it only turns.
+local function steer(velocity: Vector3, push: Vector3, baseSpeed: number): Vector3
+	local limit = math.max(velocity.Magnitude, baseSpeed)
+	local steered = velocity + push
+	return if steered.Magnitude > limit then steered.Unit * limit else steered
 end
 
 ----------------------------------------------------------------------
@@ -305,8 +334,13 @@ local function stepGround(b: Body, dt: number)
 	if b.modeTime > Config.LandingGrace then
 		b.groundSpeed -= Config.GroundFriction * dt
 	end
-	if b.humanoid.MoveDirection.Magnitude < 0.1 then
+	local wish = b.humanoid.MoveDirection
+	if wish.Magnitude < 0.1 then
 		b.groundSpeed = 0 -- letting go of the stick stops you, so landings are precise
+	else
+		-- Only speed you already have that way counts, so sharp turns and walls cost you.
+		local along = b.root.AssemblyLinearVelocity:Dot(wish.Unit)
+		b.groundSpeed = math.min(b.groundSpeed, along + GROUND_TURN_MARGIN)
 	end
 	b.groundSpeed = math.max(b.groundSpeed, Config.WalkSpeed)
 	b.humanoid.WalkSpeed = b.groundSpeed
@@ -383,13 +417,20 @@ local function stepAir(b: Body, dt: number)
 		return
 	end
 
-	-- Steering turns or brakes you but never adds speed beyond AirBaseSpeed.
-	local wish = if b.steerLock > 0 then Vector3.zero else b.humanoid.MoveDirection
-	local horizontal = flat(velocity)
-	local limit = math.max(horizontal.Magnitude, Config.AirBaseSpeed)
-	local steered = horizontal + wish * Config.AirAcceleration * dt
-	if steered.Magnitude > limit then
-		steered = steered.Unit * limit
+	local wish = b.humanoid.MoveDirection
+	local steered = flat(velocity)
+	if b.steerLock == 0 and wish.Magnitude > 0.05 then
+		local direction = wish.Unit
+		local push = wish.Magnitude * Config.StrafeAcceleration * dt
+		local rest
+		steered, rest = strafe(steered, direction, push, Config.StrafeWindow)
+		if steered.Magnitude > Config.AirBaseSpeed then
+			-- At speed, forward and back steer at full strength; left and right alone much less.
+			local look = unitOr(flat(workspace.CurrentCamera.CFrame.LookVector), b.facing)
+			local sideShare = Config.SideSteerAcceleration / Config.StrafeAcceleration
+			rest *= sideShare + (1 - sideShare) * math.abs(direction:Dot(look))
+		end
+		steered = steer(steered, direction * rest, Config.AirBaseSpeed)
 	end
 	b.root.AssemblyLinearVelocity = Vector3.new(steered.X, velocity.Y, steered.Z)
 	b.facing = unitOr(steered, b.facing)
@@ -421,11 +462,18 @@ local function stepSwing(b: Body, dt: number, jumpPressed: boolean, grappleRelea
 	local toAnchor = rope.anchor.WorldPosition - b.root.Position
 	local inward = unitOr(toAnchor, UP)
 	local wish = b.humanoid.MoveDirection
-	local push = (wish - inward * wish:Dot(inward)) * Config.SwingAcceleration * dt
+	wish -= inward * wish:Dot(inward) -- only the part the rope lets you move in
 	velocity += UP * workspace.Gravity * (1 - Config.SwingGravityScale) * dt
-	local pushed = velocity + push
-	local limit = math.max(velocity.Magnitude, Config.SwingMaxSpeed)
-	velocity = if pushed.Magnitude > limit then pushed.Unit * limit else pushed
+	velocity = steer(velocity, wish * Config.SwingAcceleration * dt, Config.SwingPumpSpeed)
+	-- Side-on only: against your travel this would be a brake strong enough to stop the swing.
+	if
+		wish.Magnitude > 0.05
+		and velocity.Magnitude > Config.SwingStrafeMinSpeed
+		and velocity:Dot(wish.Unit) > -OVERTURN * velocity.Magnitude
+	then
+		local push = wish.Magnitude * Config.SwingStrafeAcceleration * dt
+		velocity = strafe(velocity, wish.Unit, push, Config.SwingStrafeWindow)
+	end
 	b.root.AssemblyLinearVelocity = velocity
 
 	-- Lean along the rope.
@@ -510,7 +558,7 @@ local function step(dt: number)
 	b.jumpBuffer = if jumpPressed then Config.JumpBuffer else math.max(b.jumpBuffer - dt, 0)
 
 	local origin, look = AimCamera.getAim()
-	-- While swinging this is the next anchor, so the player can plan the release.
+	-- While swinging this is the next place to attach, so the player can plan the release.
 	local current = if b.rope then b.rope.anchor.Parent else nil
 	target = GrappleTargeting.find(b.root, origin, look, b.params, current)
 
